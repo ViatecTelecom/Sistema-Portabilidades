@@ -30,7 +30,7 @@ Deno.serve(async (req) => {
       const nu = await cu.json();
       if (!cu.ok) return json({ error: "Não foi possível criar o login.", detalhe: nu?.msg || nu?.message }, 400);
       const ins = await fetch(`${URL_}/rest/v1/usuarios`, { method: "POST", headers: { ...H, Prefer: "return=minimal" },
-        body: JSON.stringify({ nome, usuario, perfil, ativo: true, auth_user_id: nu.id, senha: "" }) });
+        body: JSON.stringify({ nome, usuario, perfil, ativo: true, auth_user_id: nu.id }) });
       if (!ins.ok) {
         await fetch(`${URL_}/auth/v1/admin/users/${nu.id}`, { method: "DELETE", headers: H });
         return json({ error: "Não foi possível gravar o usuário." }, 400);
