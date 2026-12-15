@@ -1,0 +1,37 @@
+-- Portar Fixo: DESFAZ 01-up.sql (volta às regras abertas originais). 2026-12-15 NetOps
+begin;
+drop policy if exists pf_usuarios_select on public.usuarios;
+drop policy if exists pf_port_select on public.portabilidades;
+drop policy if exists pf_port_insert on public.portabilidades;
+drop policy if exists pf_port_update on public.portabilidades;
+drop policy if exists pf_hist_select on public.historico_status;
+drop policy if exists pf_linhas_admin on public.linhas_parceiros;
+drop policy if exists pf_parceiros_admin on public.parceiros_telefonia;
+drop policy if exists pf_arq_select on storage.objects;
+drop policy if exists pf_arq_insert on storage.objects;
+grant all on public.usuarios, public.portabilidades, public.historico_status, public.linhas_parceiros, public.parceiros_telefonia to anon, authenticated;
+create policy "Permitir inserir historico_status" on public.historico_status for insert to public with check (true);
+create policy "Permitir leitura de historico_status" on public.historico_status for select to public using (true);
+create policy linhas_parceiros_edicao on public.linhas_parceiros for update to anon using (true) with check (true);
+create policy linhas_parceiros_insercao on public.linhas_parceiros for insert to anon with check (true);
+create policy linhas_parceiros_leitura on public.linhas_parceiros for select to anon using (true);
+create policy "Permitir atualizar portabilidades" on public.portabilidades for update to public using (true) with check (true);
+create policy "Permitir inserir portabilidades" on public.portabilidades for insert to public with check (true);
+create policy "Permitir leitura de portabilidades" on public.portabilidades for select to public using (true);
+create policy "Permitir atualizar usuarios" on public.usuarios for update to public using (true) with check (true);
+create policy "Permitir inserir usuarios" on public.usuarios for insert to public with check (true);
+create policy "Permitir leitura de usuarios" on public.usuarios for select to public using (true);
+update storage.buckets set public = true where id in ('faturas-portabilidade','termos-portabilidade');
+create policy "Permitir atualizar faturas portabilidade" on storage.objects for update to public using (bucket_id = 'faturas-portabilidade') with check (bucket_id = 'faturas-portabilidade');
+create policy "Permitir atualizar termos portabilidade" on storage.objects for update to public using (bucket_id = 'termos-portabilidade') with check (bucket_id = 'termos-portabilidade');
+create policy "Permitir leitura de faturas portabilidade" on storage.objects for select to public using (bucket_id = 'faturas-portabilidade');
+create policy "Permitir leitura de termos portabilidade" on storage.objects for select to public using (bucket_id = 'termos-portabilidade');
+create policy "Permitir upload de faturas portabilidade" on storage.objects for insert to public with check (bucket_id = 'faturas-portabilidade');
+create policy "Permitir upload de termos portabilidade" on storage.objects for insert to public with check (bucket_id = 'termos-portabilidade');
+alter function public.registrar_historico_status() security invoker;
+drop function if exists app_private.usuario_atual();
+drop function if exists app_private.is_admin();
+drop schema if exists app_private;
+commit;
+-- (complemento) volta o search_path padrão do gatilho
+alter function public.registrar_historico_status() reset search_path;

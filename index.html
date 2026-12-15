@@ -1764,6 +1764,7 @@ textarea:hover {
 
         <nav class="menu" id="menuPrincipal"></nav>
 
+        <button class="btn btn-light logout" onclick="abrirTrocaSenha(false)">Alterar senha</button>
         <button class="btn btn-dark logout" onclick="logout()">Sair</button>
       </aside>
 
@@ -2021,6 +2022,87 @@ textarea:hover {
 
     const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
+    // ===== Segurança (2026-12-15): login pelo Supabase Auth e arquivos com link temporário =====
+    const DOMINIO_LOGIN = "usuarios.portarfixo.viatectelecom.com.br";
+    const USUARIO_COLS = "id,nome,usuario,perfil,ativo,criado_em,atualizado_em,parceiro_id,auth_user_id";
+    let trocaSenhaPendente = false;
+
+    function emailDoUsuario(usuario) {
+      return `${String(usuario || "").trim().toLowerCase()}@${DOMINIO_LOGIN}`;
+    }
+
+    async function carregarUsuarioDaSessao() {
+      const { data: { session } } = await supabaseClient.auth.getSession();
+      if (!session) return null;
+      const { data, error } = await supabaseClient
+        .from("usuarios")
+        .select(USUARIO_COLS)
+        .eq("auth_user_id", session.user.id)
+        .eq("ativo", true)
+        .maybeSingle();
+      if (error || !data) return null;
+      return data;
+    }
+
+    // Fatura/termo do Storage abre com link temporário (5 min). Outros links abrem normalmente.
+    function abrirArquivo(ev, url) {
+      const m = String(url || "").match(/\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/([^?#]+)/);
+      if (!m) return true;
+      ev.preventDefault();
+      const janela = window.open("", "_blank");
+      supabaseClient.storage.from(m[1]).createSignedUrl(decodeURIComponent(m[2]), 300).then(({ data, error }) => {
+        if (error || !data?.signedUrl) {
+          if (janela) janela.close();
+          alert("Não foi possível abrir o arquivo (sem permissão ou arquivo inexistente).");
+          return;
+        }
+        if (janela) janela.location = data.signedUrl; else window.location = data.signedUrl;
+      });
+      return false;
+    }
+
+    async function chamarAdminUsuarios(body) {
+      const { data, error } = await supabaseClient.functions.invoke("admin-usuarios", { body });
+      if (error) {
+        let msg = "Erro ao falar com o servidor.";
+        try { msg = (await error.context.json()).error || msg; } catch (_) {}
+        return { ok: false, error: msg };
+      }
+      return data?.ok ? { ok: true } : { ok: false, error: data?.error || "Erro." };
+    }
+
+    function abrirTrocaSenha(obrigatoria) {
+      trocaSenhaPendente = !!obrigatoria;
+      document.getElementById("modalTitle").textContent = obrigatoria ? "Defina sua nova senha" : "Alterar minha senha";
+      document.getElementById("modalContent").innerHTML = `
+        ${obrigatoria ? `<p>Por segurança, crie uma senha nova antes de continuar.</p>` : ""}
+        <div class="grid grid-2">
+          <div class="form-group">
+            <label>Nova senha (mínimo 8 caracteres)</label>
+            <input id="nova_senha_1" type="password" autocomplete="new-password">
+          </div>
+          <div class="form-group">
+            <label>Repita a nova senha</label>
+            <input id="nova_senha_2" type="password" autocomplete="new-password">
+          </div>
+        </div>
+        <div class="actions"><button class="btn btn-green" onclick="salvarNovaSenha()">Salvar senha</button></div>
+        <div id="trocaSenhaMsg"></div>`;
+      abrirModal();
+    }
+
+    async function salvarNovaSenha() {
+      const s1 = document.getElementById("nova_senha_1").value;
+      const s2 = document.getElementById("nova_senha_2").value;
+      const msg = document.getElementById("trocaSenhaMsg");
+      if (s1.length < 8) { msg.innerHTML = `<div class="msg error">A senha precisa ter pelo menos 8 caracteres.</div>`; return; }
+      if (s1 !== s2) { msg.innerHTML = `<div class="msg error">As senhas não conferem.</div>`; return; }
+      const { error } = await supabaseClient.auth.updateUser({ password: s1, data: { trocar_senha: false } });
+      if (error) { msg.innerHTML = `<div class="msg error">Não foi possível alterar a senha. Use uma senha diferente da atual.</div>`; return; }
+      trocaSenhaPendente = false;
+      fecharModal();
+      alert("Senha alterada com sucesso.");
+    }
     let usuarioLogado = null;
     let filtroMinhasSolicitacoes = "andamento";
     let currentStep = 0;
@@ -2213,14 +2295,18 @@ let assinaturaDesenhada = false;
 ];
 
     document.addEventListener("DOMContentLoaded", () => {
-      const saved = localStorage.getItem("portabilidade_usuario");
-      if (saved) {
-        usuarioLogado = JSON.parse(saved);
-        entrarSistema();
-      } else {
-        document.getElementById("loginPage").classList.remove("hidden");
-      }
-
+      localStorage.removeItem("portabilidade_usuario");
+      carregarUsuarioDaSessao().then(async (u) => {
+        if (u) {
+          usuarioLogado = u;
+          entrarSistema();
+          const { data: { user } } = await supabaseClient.auth.getUser();
+          if (user?.user_metadata?.trocar_senha) abrirTrocaSenha(true);
+        } else {
+          await supabaseClient.auth.signOut();
+          document.getElementById("loginPage").classList.remove("hidden");
+        }
+      });
       document.getElementById("loginForm").addEventListener("submit", fazerLogin);
       renderStep();
     });
@@ -2234,22 +2320,23 @@ let assinaturaDesenhada = false;
 
       msg.innerHTML = "";
 
-      const { data, error } = await supabaseClient
-        .from("usuarios")
-        .select("*")
-        .eq("usuario", usuario)
-        .eq("senha", senha)
-        .eq("ativo", true)
-        .maybeSingle();
+      const { data: auth, error: authError } = await supabaseClient.auth.signInWithPassword({
+        email: emailDoUsuario(usuario),
+        password: senha
+      });
+
+      const data = authError ? null : await carregarUsuarioDaSessao();
+      const error = authError;
 
       if (error || !data) {
+        if (!error) await supabaseClient.auth.signOut();
         msg.innerHTML = `<div class="msg error">Usuário ou senha inválidos.</div>`;
         return;
       }
 
       usuarioLogado = data;
-      localStorage.setItem("portabilidade_usuario", JSON.stringify(usuarioLogado));
       entrarSistema();
+      if (auth?.user?.user_metadata?.trocar_senha) abrirTrocaSenha(true);
     }
 
 
@@ -2310,9 +2397,10 @@ let assinaturaDesenhada = false;
   carregarMinhasSolicitacoes();
 }
 }
-    function logout() {
+    async function logout() {
       localStorage.removeItem("portabilidade_usuario");
       usuarioLogado = null;
+      await supabaseClient.auth.signOut();
       location.reload();
     }
 
@@ -2990,7 +3078,7 @@ if (abaAndamento && abaFinalizadas) {
          <div class="actions">
   <button class="btn btn-light" onclick='copiarTexto(${JSON.stringify(item)})'>Copiar</button>
   <button class="btn btn-primary" onclick='gerarPDF(${JSON.stringify(item)})'>PDF</button>
-  ${item.termo_pdf_url ? `<a class="btn btn-green" href="${item.termo_pdf_url}" target="_blank">Termo</a>` : ""}
+  ${item.termo_pdf_url ? `<a class="btn btn-green" href="${item.termo_pdf_url}" target="_blank" onclick="return abrirArquivo(event, this.href)">Termo</a>` : ""}
   ${item.whatsapp_cliente && item.autentique_assinatura_url ? `<button class="btn btn-green" onclick='enviarWhatsAppCliente(${JSON.stringify(item)})'>Enviar link para assinatura</button>` : ""}
   ${(item.termo_aceito === true || item.autentique_status === "assinado") && item.status !== "Dados recebidos" ? `<button class="btn btn-primary" onclick='finalizarEnviarNOC(${JSON.stringify(item)})'>Finalizar e enviar ao NOC</button>` : ""}
   ${item.status === "Dados recebidos" ? `<button class="btn btn-green" onclick='notificarNOC(${JSON.stringify(item)})'>Notificar NOC</button>` : ""}
@@ -3176,7 +3264,7 @@ function limparFiltrosMinhas() {
             <div class="actions">
               <button class="btn btn-light" onclick='abrirModalPortabilidade(${JSON.stringify(item)})'>Editar</button>
               <button class="btn btn-primary" onclick='gerarPDF(${JSON.stringify(item)})'>PDF</button>
-              ${item.termo_pdf_url ? `<a class="btn btn-green" href="${item.termo_pdf_url}" target="_blank">Termo</a>` : ""}
+              ${item.termo_pdf_url ? `<a class="btn btn-green" href="${item.termo_pdf_url}" target="_blank" onclick="return abrirArquivo(event, this.href)">Termo</a>` : ""}
             </div>
           </td>
         </tr>
@@ -3252,14 +3340,14 @@ function limparFiltrosMinhas() {
     ${item.anexo_fatura_url ? `
       <div class="card">
         <strong>Anexo:</strong>
-        <a href="${item.anexo_fatura_url}" target="_blank">${escapeHTML(item.anexo_fatura_nome || "Abrir fatura")}</a>
+        <a href="${item.anexo_fatura_url}" target="_blank" onclick="return abrirArquivo(event, this.href)">${escapeHTML(item.anexo_fatura_nome || "Abrir fatura")}</a>
       </div>
     ` : `<p class="small">Nenhuma fatura anexada.</p>`}
 
     ${item.termo_pdf_url ? `
       <div class="card">
         <strong>Termo assinado:</strong>
-        <a href="${item.termo_pdf_url}" target="_blank">${escapeHTML(item.termo_pdf_nome || "Abrir termo assinado")}</a>
+        <a href="${item.termo_pdf_url}" target="_blank" onclick="return abrirArquivo(event, this.href)">${escapeHTML(item.termo_pdf_nome || "Abrir termo assinado")}</a>
       </div>
     ` : `<p class="small">Termo assinado não encontrado.</p>`}
 
@@ -3333,7 +3421,7 @@ function limparFiltrosMinhas() {
 
       const { data, error } = await supabaseClient
         .from("usuarios")
-        .select("*")
+        .select(USUARIO_COLS)
         .order("criado_em", { ascending: false });
 
       if (error) {
@@ -3385,9 +3473,9 @@ function limparFiltrosMinhas() {
           </div>
 
           <div class="form-group">
-            <label>Senha *</label>
+            <label>${editando ? "Nova senha (deixe em branco para manter)" : "Senha provisória * (mín. 8)"}</label>
             <div class="password-wrap">
-              <input id="user_senha" type="password" autocomplete="new-password" value="${escapeAttr(user?.senha || "")}">
+              <input id="user_senha" type="password" autocomplete="new-password" value="">
               <button type="button" class="eye-btn" onclick="togglePassword('user_senha', this)">👁️</button>
             </div>
           </div>
@@ -3415,15 +3503,10 @@ function limparFiltrosMinhas() {
 
     async function criarUsuario() {
       const payload = getUsuarioPayload();
-
       if (!payload) return;
-
-      const { error } = await supabaseClient
-        .from("usuarios")
-        .insert(payload);
-
-      if (error) {
-        document.getElementById("userMsg").innerHTML = `<div class="msg error">Erro ao criar usuário. Talvez o usuário já exista.</div>`;
+      const r = await chamarAdminUsuarios({ acao: "criar", ...payload });
+      if (!r.ok) {
+        document.getElementById("userMsg").innerHTML = `<div class="msg error">${escapeHTML(r.error)}</div>`;
         return;
       }
 
@@ -3432,17 +3515,11 @@ function limparFiltrosMinhas() {
     }
 
     async function salvarUsuario(id) {
-      const payload = getUsuarioPayload();
-
+      const payload = getUsuarioPayload(true);
       if (!payload) return;
-
-      const { error } = await supabaseClient
-        .from("usuarios")
-        .update(payload)
-        .eq("id", id);
-
-      if (error) {
-        document.getElementById("userMsg").innerHTML = `<div class="msg error">Erro ao salvar usuário.</div>`;
+      const r = await chamarAdminUsuarios({ acao: "atualizar", id, ...payload });
+      if (!r.ok) {
+        document.getElementById("userMsg").innerHTML = `<div class="msg error">${escapeHTML(r.error)}</div>`;
         return;
       }
 
@@ -3450,34 +3527,32 @@ function limparFiltrosMinhas() {
       await carregarUsuarios();
     }
 
-    function getUsuarioPayload() {
+    function getUsuarioPayload(editando = false) {
       const nome = document.getElementById("user_nome").value.trim();
       const usuario = document.getElementById("user_usuario").value.trim();
       const senha = document.getElementById("user_senha").value.trim();
       const perfil = document.getElementById("user_perfil").value;
 
-      if (!nome || !usuario || !senha) {
+      if (!nome || !usuario || (!editando && !senha)) {
         document.getElementById("userMsg").innerHTML = `<div class="msg error">Preencha nome, usuário e senha.</div>`;
         return null;
       }
-
+      if (senha && senha.length < 8) {
+        document.getElementById("userMsg").innerHTML = `<div class="msg error">A senha precisa ter pelo menos 8 caracteres.</div>`;
+        return null;
+      }
       return {
         nome,
         usuario,
         senha,
-        perfil,
-        ativo: true
+        perfil
       };
     }
 
     async function alterarStatusUsuario(id, ativo) {
-      const { error } = await supabaseClient
-        .from("usuarios")
-        .update({ ativo })
-        .eq("id", id);
-
-      if (error) {
-        alert("Erro ao alterar usuário.");
+      const r = await chamarAdminUsuarios({ acao: "status", id, ativo });
+      if (!r.ok) {
+        alert(r.error || "Erro ao alterar usuário.");
         return;
       }
 
@@ -3489,6 +3564,7 @@ function limparFiltrosMinhas() {
     }
 
     function fecharModal() {
+      if (trocaSenhaPendente) { logout(); return; }
       document.getElementById("modalBackdrop").classList.add("hidden");
       document.getElementById("modalContent").innerHTML = "";
     }
@@ -3544,7 +3620,7 @@ async function carregarRecebidas() {
   <div class="actions">
     <button class="btn btn-light" onclick='abrirModalPortabilidade(${JSON.stringify(item)})'>Ver/Editar</button>
     <button class="btn btn-primary" onclick='gerarPDF(${JSON.stringify(item)})'>PDF</button>
-    ${item.termo_pdf_url ? `<a class="btn btn-green" href="${item.termo_pdf_url}" target="_blank">Termo</a>` : ""}
+    ${item.termo_pdf_url ? `<a class="btn btn-green" href="${item.termo_pdf_url}" target="_blank" onclick="return abrirArquivo(event, this.href)">Termo</a>` : ""}
     <button class="btn btn-green" onclick='notificarNOC(${JSON.stringify(item)})'>Notificar</button>
   </div>
 </td>
